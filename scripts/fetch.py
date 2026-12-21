@@ -155,12 +155,18 @@ class FetchError(Exception):
     pass
 
 
-def http_get(url: str, ua: str = BROWSER_UA, tries: int = 3, timeout: int = 30) -> bytes:
-    """GET with backoff. Raises FetchError rather than returning something falsy."""
+def http_get(url: str, ua: str = BROWSER_UA, tries: int = 3, timeout: int = 30,
+             headers: dict | None = None) -> bytes:
+    """GET with backoff. Raises FetchError rather than returning something falsy.
+
+    `headers` are added on top of the defaults, for a provider that insists on
+    more than a User-Agent -- see NASDAQ_HEADERS.
+    """
     last = None
     for attempt in range(tries):
         req = urllib.request.Request(
-            url, headers={"User-Agent": ua, "Accept": "application/json,text/csv,*/*"}
+            url, headers={"User-Agent": ua, "Accept": "application/json,text/csv,*/*",
+                          **(headers or {})}
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -208,6 +214,25 @@ def get_json(url: str, ua: str = BROWSER_UA, **kw) -> dict:
 def sec_get(url: str) -> dict:
     SEC_LIMITER.wait()
     return get_json(url, ua=sec_ua())
+
+
+# api.nasdaq.com stalls a request without these -- it accepts the connection and
+# never answers, so the caller sees a read timeout, not a refusal. It began on
+# 2026-12-18 and cost every run from then on: each name burned three 30s
+# timeouts before falling through to a Yahoo that was 429ing the IP anyway, and
+# the fetch hit its own time bound at about name 40 of 61. Measured by dropping
+# one header at a time from a full browser set: Accept-Language and Origin are
+# required; Referer, Accept-Encoding and the UA's version are not. Nasdaq only:
+# an Origin naming nasdaq.com has no business on a request to the SEC.
+NASDAQ_HEADERS = {
+    "Accept-Language": "en-US,en;q=0.9",
+    "Origin": "https://www.nasdaq.com",
+}
+
+
+def nasdaq_get(url: str) -> dict:
+    PRICE_LIMITER.wait()
+    return get_json(url, headers=NASDAQ_HEADERS)
 
 
 # --------------------------------------------------------------------------- db
@@ -286,8 +311,7 @@ def fetch_bars_nasdaq(symbol: str, lookback_days: int, asset_class: str = "stock
         f"https://api.nasdaq.com/api/quote/{urllib.parse.quote(symbol)}/historical"
         f"?assetclass={asset_class}&fromdate={start}&todate={end}&limit=9999"
     )
-    PRICE_LIMITER.wait()
-    payload = get_json(url)
+    payload = nasdaq_get(url)
     if (payload.get("status") or {}).get("rCode") != 200:
         raise FetchError(f"nasdaq rCode {(payload.get('status') or {}).get('rCode')}")
 
@@ -916,8 +940,7 @@ def fetch_short_interest(symbol: str) -> list[dict]:
     url = (f"https://api.nasdaq.com/api/quote/{urllib.parse.quote(symbol)}"
            f"/short-interest?assetclass=stocks")
     try:
-        PRICE_LIMITER.wait()
-        payload = get_json(url)
+        payload = nasdaq_get(url)
     except FetchError:
         return []
     rows = ((payload.get("data") or {}).get("shortInterestTable") or {}).get("rows") or []

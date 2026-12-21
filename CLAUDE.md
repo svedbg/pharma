@@ -163,6 +163,18 @@ is the entire reason two providers are wired up. A body that is not JSON is
 what "this source did not answer" looks like, so it is reported as that, with
 the first 120 bytes attached to name the impostor.
 
+**Nasdaq stalls a request it does not like rather than refusing it.** From
+2026-12-18 `api.nasdaq.com` accepted the connection and then never answered any
+request without `Accept-Language` and `Origin: https://www.nasdaq.com`, so the
+pipeline saw read timeouts, not an error. Each name burned three 30-second
+timeouts before falling through to a Yahoo that was 429ing the IP anyway, the
+fetch hit its own time bound around name 40 of 61, and four consecutive runs died
+with exit 124 — which reads exactly like a network outage and was not one:
+every other host answered throughout. `NASDAQ_HEADERS` carries the two, sent by
+`nasdaq_get()` only, because an `Origin` naming nasdaq.com has no business on a
+request to the SEC. If price fetches start timing out again while other hosts
+answer, retry with a full browser header set before suspecting the network.
+
 **A stale CIK map beats no run.** `load_cik_map` is the first request the run
 makes, and its failure ended the run before a single price was fetched. CIKs
 move at the pace of corporate actions, not of trading days: a map a fortnight

@@ -294,6 +294,69 @@ def test_a_bad_price_response_falls_back_to_the_other_provider(monkeypatch):
     assert source == "yahoo" and bars
 
 
+class _Resp:
+    def __init__(self, body: bytes):
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return self.body
+
+
+def _capture_requests(monkeypatch, body: bytes) -> list[dict]:
+    """Record the headers of every request that reaches urlopen, lower-cased.
+
+    urllib normalises header names ('Accept-language'), so compare lower-case.
+    """
+    sent: list[dict] = []
+
+    def fake_urlopen(req, timeout=None):
+        sent.append({k.lower(): v for k, v in req.header_items()})
+        return _Resp(body)
+
+    monkeypatch.setattr(fetch.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(fetch.PRICE_LIMITER, "wait", lambda: None)
+    monkeypatch.setattr(fetch.SEC_LIMITER, "wait", lambda: None)
+    return sent
+
+
+def test_nasdaq_requests_carry_the_headers_it_now_requires(monkeypatch):
+    """api.nasdaq.com stalls a request without Accept-Language and Origin --
+    it never answers, so it reads as a timeout. That took down every run from
+    2026-12-18 until these were added. Both Nasdaq call sites must send them,
+    asserted at urlopen so the test sees what actually goes over the wire."""
+    sent = _capture_requests(monkeypatch, (FIXTURES / "nasdaq_historical.json").read_bytes())
+    bars, _meta = fetch.fetch_bars_nasdaq("XBI", 30, "etf")
+    assert bars
+    fetch.fetch_short_interest("XBI")
+
+    assert len(sent) == 2, "one request from each Nasdaq call site"
+    for headers in sent:
+        assert headers["accept-language"]
+        assert headers["origin"] == "https://www.nasdaq.com"
+        assert headers["user-agent"] == fetch.BROWSER_UA, "the defaults must survive the extras"
+
+
+def test_the_nasdaq_headers_stay_on_nasdaq(monkeypatch):
+    """An Origin naming nasdaq.com has no business on a request to the SEC,
+    which already polices its User-Agent, or to Yahoo."""
+    sent = _capture_requests(monkeypatch, b"{}")
+    monkeypatch.setattr(fetch, "sec_ua", lambda: "pharma-desk/test (ci@example.org)")
+    fetch.sec_get("https://data.sec.gov/submissions/CIK0000000000.json")
+    with pytest.raises(fetch.FetchError):
+        fetch.fetch_bars_yahoo("XBI", 400)
+
+    assert sent, "both providers should have been asked"
+    for headers in sent:
+        assert "origin" not in headers
+        assert "accept-language" not in headers
+
+
 @pytest.fixture
 def cik_cache(monkeypatch, tmp_path):
     """Point load_cik_map at a throwaway cache, with the SEC identity stubbed.
